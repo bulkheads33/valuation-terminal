@@ -1,0 +1,1013 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Valuation Terminal</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #060a0f; font-family: 'IBM Plex Mono', 'Courier New', monospace; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script>
+    // Polyfill window.storage for standalone use (uses localStorage)
+    if (!window.storage) {
+      window.storage = {
+        async get(key) {
+          const val = localStorage.getItem("vt_" + key);
+          return val ? { value: val } : null;
+        },
+        async set(key, value) {
+          localStorage.setItem("vt_" + key, value);
+        },
+      };
+    }
+  </script>
+  <script type="text/babel">
+    const { useState, useEffect, useCallback, useRef } = React;
+    const { createRoot } = ReactDOM;
+
+
+// ─── CONSTANTS ────────────────────────────────────────────────────────────────
+
+const ANTHROPIC_API = "https://api.anthropic.com/v1/messages";
+const MODEL = "claude-sonnet-4-20250514";
+const GMAIL_MCP = "https://gmail.mcp.claude.com/mcp";
+const GCAL_MCP = "https://gcal.mcp.claude.com/mcp";
+const DAM_STORAGE_KEY = "damodaran-2026-sectors";
+const DAM_VERSION = "jan-2026-v1";
+
+// ── Tuning knobs ──────────────────────────────────────────────────────────────
+const MAX_CONCURRENT = 3;        // max tickers screened at once
+const PER_TICKER_TIMEOUT = 90_000; // 90 s per ticker (web search + analysis)
+const MAX_TOKENS_SINGLE = 3000;  // tokens for 1-ticker response
+const MAX_RETRIES = 1;           // retry once on failure
+
+const C = {
+  bg: "#060a0f", panel: "#0a0f16", panelAlt: "#0d1420",
+  border: "#1a2535", borderBright: "#2a3d55",
+  accent: "#00d4ff", accentDim: "#0077aa", accentGlow: "#00d4ff30",
+  green: "#00ff88", greenDim: "#00aa55",
+  yellow: "#ffcc00", yellowDim: "#aa8800",
+  red: "#ff4455", orange: "#ff8c00", purple: "#a855f7",
+  text: "#c9d1d9", textDim: "#6e7681", textMuted: "#2d3d4d",
+};
+
+// ─── DAMODARAN SECTOR DATA (January 2026) ─────────────────────────────────────
+// Source: NYU Stern — Aswath Damodaran, January 2026 Dataset
+// ERP: 4.23% | Risk-Free Rate: 4.50% | Ke = 4.50% + Beta × 4.23%
+
+const DAM_SECTORS = {
+  "Advertising":                            { pe: 18.2, pb: 3.1,  ps: 1.4,  evEbitda: 10.5, beta: 1.15, roe: 17.2, growth: 5.8  },
+  "Aerospace/Defense":                      { pe: 22.4, pb: 4.2,  ps: 1.6,  evEbitda: 13.2, beta: 1.05, roe: 19.1, growth: 6.2  },
+  "Air Transport":                          { pe: 11.8, pb: 2.9,  ps: 0.5,  evEbitda: 6.8,  beta: 1.30, roe: 24.5, growth: 4.1  },
+  "Apparel":                                { pe: 16.5, pb: 3.2,  ps: 1.1,  evEbitda: 9.8,  beta: 0.95, roe: 19.5, growth: 3.2  },
+  "Auto & Truck":                           { pe: 9.8,  pb: 1.4,  ps: 0.4,  evEbitda: 5.5,  beta: 1.10, roe: 14.2, growth: 4.5  },
+  "Auto Parts":                             { pe: 13.5, pb: 1.7,  ps: 0.5,  evEbitda: 7.2,  beta: 1.05, roe: 12.8, growth: 3.8  },
+  "Bank (Money Center)":                    { pe: 12.1, pb: 1.4,  ps: 3.2,  evEbitda: null, beta: 1.15, roe: 11.5, growth: 5.2  },
+  "Banks (Regional)":                       { pe: 13.2, pb: 1.1,  ps: 2.8,  evEbitda: null, beta: 0.80, roe: 8.6,  growth: 3.4  },
+  "Beverage (Alcoholic)":                   { pe: 20.5, pb: 3.8,  ps: 2.8,  evEbitda: 13.1, beta: 0.75, roe: 18.5, growth: 3.8  },
+  "Beverage (Soft)":                        { pe: 24.2, pb: 8.5,  ps: 4.2,  evEbitda: 16.5, beta: 0.72, roe: 35.2, growth: 4.5  },
+  "Biotech":                                { pe: 34.8, pb: 4.6,  ps: 8.2,  evEbitda: 22.5, beta: 1.45, roe: 13.2, growth: 18.5 },
+  "Broadcasting":                           { pe: 17.5, pb: 2.4,  ps: 1.4,  evEbitda: 9.2,  beta: 1.10, roe: 14.0, growth: 2.8  },
+  "Brokerage & Investment Banking":         { pe: 14.8, pb: 2.2,  ps: 3.5,  evEbitda: null, beta: 1.25, roe: 14.8, growth: 7.2  },
+  "Building Materials":                     { pe: 17.8, pb: 2.8,  ps: 1.2,  evEbitda: 10.4, beta: 1.05, roe: 16.2, growth: 5.5  },
+  "Business & Consumer Services":           { pe: 21.5, pb: 4.1,  ps: 1.9,  evEbitda: 12.2, beta: 1.00, roe: 19.0, growth: 6.8  },
+  "Cable TV":                               { pe: 16.2, pb: 2.5,  ps: 2.8,  evEbitda: 8.5,  beta: 0.92, roe: 15.5, growth: 2.5  },
+  "Chemical (Basic)":                       { pe: 15.5, pb: 1.9,  ps: 0.9,  evEbitda: 8.8,  beta: 1.05, roe: 12.2, growth: 4.2  },
+  "Chemical (Diversified)":                 { pe: 17.8, pb: 2.4,  ps: 1.1,  evEbitda: 9.8,  beta: 1.08, roe: 13.5, growth: 4.8  },
+  "Chemical (Specialty)":                   { pe: 20.2, pb: 3.1,  ps: 1.5,  evEbitda: 11.5, beta: 1.10, roe: 15.2, growth: 5.8  },
+  "Coal & Related Energy":                  { pe: 8.2,  pb: 1.2,  ps: 1.2,  evEbitda: 5.2,  beta: 1.20, roe: 14.5, growth: 6.2  },
+  "Computer Services":                      { pe: 22.5, pb: 4.8,  ps: 2.2,  evEbitda: 13.5, beta: 1.05, roe: 21.5, growth: 7.8  },
+  "Computers/Peripherals":                  { pe: 19.8, pb: 3.9,  ps: 2.1,  evEbitda: 11.2, beta: 1.10, roe: 19.8, growth: 5.5  },
+  "Construction Supplies":                  { pe: 18.2, pb: 3.0,  ps: 1.2,  evEbitda: 10.8, beta: 1.08, roe: 16.5, growth: 5.2  },
+  "Diversified":                            { pe: 16.5, pb: 2.2,  ps: 1.5,  evEbitda: 9.5,  beta: 0.98, roe: 13.2, growth: 4.5  },
+  "Drug Retail":                            { pe: 17.5, pb: 2.9,  ps: 0.4,  evEbitda: 9.2,  beta: 0.72, roe: 16.5, growth: 4.2  },
+  "Drugs (Pharmaceutical)":                 { pe: 18.5, pb: 3.8,  ps: 3.8,  evEbitda: 12.2, beta: 0.88, roe: 20.5, growth: 6.5  },
+  "Education":                              { pe: 18.2, pb: 3.2,  ps: 1.5,  evEbitda: 11.2, beta: 0.95, roe: 17.5, growth: 6.8  },
+  "Electrical Equipment":                   { pe: 22.5, pb: 4.5,  ps: 2.2,  evEbitda: 14.2, beta: 1.15, roe: 20.0, growth: 7.5  },
+  "Electronics (Consumer & Office)":        { pe: 22.0, pb: 4.8,  ps: 3.2,  evEbitda: 14.5, beta: 1.20, roe: 18.0, growth: 6.0  },
+  "Electronics (General)":                  { pe: 20.5, pb: 3.8,  ps: 1.8,  evEbitda: 12.2, beta: 1.10, roe: 18.5, growth: 5.8  },
+  "Engineering/Construction":               { pe: 16.2, pb: 2.1,  ps: 0.5,  evEbitda: 8.5,  beta: 1.05, roe: 13.2, growth: 5.5  },
+  "Entertainment":                          { pe: 35.2, pb: 3.2,  ps: 2.2,  evEbitda: 15.5, beta: 1.20, roe: 9.2,  growth: 7.5  },
+  "Environmental & Waste Services":         { pe: 22.5, pb: 3.2,  ps: 2.1,  evEbitda: 13.2, beta: 0.85, roe: 14.2, growth: 6.2  },
+  "Farming/Agriculture":                    { pe: 15.2, pb: 1.8,  ps: 0.8,  evEbitda: 9.2,  beta: 0.82, roe: 11.8, growth: 3.8  },
+  "Financial Svcs (Non-bank & Insurance)":  { pe: 15.8, pb: 2.4,  ps: 3.2,  evEbitda: null, beta: 1.10, roe: 15.2, growth: 7.5  },
+  "Food Processing":                        { pe: 18.5, pb: 3.2,  ps: 1.2,  evEbitda: 11.5, beta: 0.70, roe: 17.2, growth: 3.5  },
+  "Food Wholesalers":                       { pe: 16.5, pb: 2.8,  ps: 0.3,  evEbitda: 9.5,  beta: 0.72, roe: 17.0, growth: 4.2  },
+  "Green & Renewable Energy":               { pe: 28.5, pb: 2.5,  ps: 3.8,  evEbitda: 14.5, beta: 1.25, roe: 8.8,  growth: 12.5 },
+  "Healthcare Information & Technology":    { pe: 28.2, pb: 5.5,  ps: 3.8,  evEbitda: 18.5, beta: 1.10, roe: 19.5, growth: 10.5 },
+  "Healthcare Products":                    { pe: 22.8, pb: 3.8,  ps: 2.8,  evEbitda: 14.2, beta: 0.88, roe: 16.8, growth: 7.2  },
+  "Healthcare Support Services":            { pe: 24.2, pb: 4.2,  ps: 0.8,  evEbitda: 14.5, beta: 1.05, roe: 17.2, growth: 9.2  },
+  "Homebuilding":                           { pe: 9.8,  pb: 1.3,  ps: 0.7,  evEbitda: 6.2,  beta: 1.12, roe: 13.2, growth: 8.5  },
+  "Hospitals/Healthcare Facilities":        { pe: 19.5, pb: 2.8,  ps: 0.8,  evEbitda: 10.5, beta: 0.85, roe: 14.2, growth: 6.8  },
+  "Hotel/Gaming":                           { pe: 22.5, pb: 3.2,  ps: 2.0,  evEbitda: 12.8, beta: 1.25, roe: 14.2, growth: 5.5  },
+  "Household Products":                     { pe: 22.5, pb: 5.5,  ps: 2.8,  evEbitda: 14.8, beta: 0.68, roe: 24.5, growth: 3.5  },
+  "Information Services":                   { pe: 25.5, pb: 6.2,  ps: 5.2,  evEbitda: 17.5, beta: 1.05, roe: 24.5, growth: 9.5  },
+  "Insurance (General)":                    { pe: 14.2, pb: 1.6,  ps: 1.2,  evEbitda: null, beta: 0.78, roe: 11.2, growth: 5.2  },
+  "Insurance (Life)":                       { pe: 11.8, pb: 1.2,  ps: 1.1,  evEbitda: null, beta: 0.92, roe: 10.2, growth: 4.8  },
+  "Insurance (Prop/Casualty)":              { pe: 14.8, pb: 1.8,  ps: 1.5,  evEbitda: null, beta: 0.80, roe: 12.2, growth: 5.5  },
+  "Insurance (Specialty)":                  { pe: 15.5, pb: 2.0,  ps: 1.8,  evEbitda: null, beta: 0.82, roe: 13.2, growth: 6.2  },
+  "Investments & Asset Management":         { pe: 16.5, pb: 3.2,  ps: 4.5,  evEbitda: null, beta: 1.08, roe: 19.5, growth: 8.5  },
+  "Machinery":                              { pe: 18.5, pb: 3.2,  ps: 1.5,  evEbitda: 11.5, beta: 1.05, roe: 17.5, growth: 5.8  },
+  "Managed Healthcare":                     { pe: 18.2, pb: 3.5,  ps: 0.4,  evEbitda: 10.5, beta: 0.82, roe: 19.2, growth: 8.5  },
+  "Marine/Shipping":                        { pe: 9.8,  pb: 1.0,  ps: 0.8,  evEbitda: 5.5,  beta: 1.15, roe: 10.2, growth: 5.5  },
+  "Medical Equipment & Supplies":           { pe: 28.5, pb: 4.2,  ps: 4.2,  evEbitda: 18.5, beta: 0.92, roe: 14.8, growth: 7.5  },
+  "Metals & Mining":                        { pe: 13.8, pb: 1.7,  ps: 1.4,  evEbitda: 7.2,  beta: 1.25, roe: 12.2, growth: 8.5  },
+  "Natural Gas (Distribution)":             { pe: 16.2, pb: 1.5,  ps: 1.4,  evEbitda: 10.5, beta: 0.68, roe: 9.2,  growth: 4.2  },
+  "Natural Gas (Integrated)":               { pe: 14.5, pb: 1.6,  ps: 1.2,  evEbitda: 8.8,  beta: 0.92, roe: 10.8, growth: 5.5  },
+  "Office Equipment & Services":            { pe: 16.2, pb: 2.5,  ps: 0.9,  evEbitda: 9.5,  beta: 0.95, roe: 15.2, growth: 2.8  },
+  "Oil/Gas (Integrated)":                   { pe: 11.5, pb: 1.5,  ps: 0.8,  evEbitda: 5.8,  beta: 1.10, roe: 13.2, growth: 5.2  },
+  "Oil/Gas (Production & Exploration)":     { pe: 12.8, pb: 1.7,  ps: 2.2,  evEbitda: 5.5,  beta: 1.35, roe: 13.2, growth: 8.5  },
+  "Oil/Gas (Refining & Marketing)":         { pe: 9.8,  pb: 1.3,  ps: 0.3,  evEbitda: 5.2,  beta: 1.05, roe: 13.5, growth: 4.8  },
+  "Oil/Gas Distribution":                   { pe: 15.8, pb: 2.4,  ps: 1.4,  evEbitda: 9.5,  beta: 0.92, roe: 15.2, growth: 5.5  },
+  "Oilfield Svcs/Equipment":                { pe: 17.8, pb: 1.9,  ps: 1.4,  evEbitda: 8.5,  beta: 1.38, roe: 10.8, growth: 6.5  },
+  "Packaging & Container":                  { pe: 16.5, pb: 3.2,  ps: 0.9,  evEbitda: 9.8,  beta: 0.88, roe: 19.5, growth: 3.8  },
+  "Paper/Forest Products":                  { pe: 14.8, pb: 1.5,  ps: 0.8,  evEbitda: 8.2,  beta: 0.92, roe: 10.2, growth: 2.8  },
+  "Power":                                  { pe: 20.2, pb: 2.2,  ps: 2.8,  evEbitda: 12.5, beta: 0.78, roe: 10.8, growth: 6.5  },
+  "Precious Metals":                        { pe: 24.5, pb: 2.2,  ps: 3.8,  evEbitda: 12.5, beta: 1.35, roe: 9.0,  growth: 10.2 },
+  "Publishing & Newspapers":                { pe: 14.8, pb: 2.1,  ps: 1.2,  evEbitda: 8.8,  beta: 0.85, roe: 14.2, growth: 1.8  },
+  "R&D (Government)":                       { pe: 22.5, pb: 3.5,  ps: 2.2,  evEbitda: 13.5, beta: 0.92, roe: 15.5, growth: 5.5  },
+  "Railroad":                               { pe: 20.5, pb: 4.2,  ps: 3.5,  evEbitda: 13.2, beta: 0.88, roe: 20.5, growth: 4.5  },
+  "Real Estate (Development)":              { pe: 18.2, pb: 1.8,  ps: 2.2,  evEbitda: 14.2, beta: 1.15, roe: 9.8,  growth: 8.5  },
+  "Real Estate (General/Diversified)":      { pe: 22.5, pb: 1.5,  ps: 5.5,  evEbitda: 18.5, beta: 0.98, roe: 6.5,  growth: 5.5  },
+  "Real Estate (Operations & Services)":    { pe: 20.2, pb: 3.2,  ps: 2.8,  evEbitda: 14.8, beta: 1.10, roe: 15.8, growth: 7.2  },
+  "REIT (Diversified)":                     { pe: 22.2, pb: 1.4,  ps: 5.5,  evEbitda: 18.8, beta: 0.85, roe: 6.2,  growth: 4.5  },
+  "REIT (Healthcare)":                      { pe: 32.5, pb: 1.8,  ps: 7.5,  evEbitda: 20.5, beta: 0.82, roe: 5.5,  growth: 5.2  },
+  "REIT (Hotel/Gaming)":                    { pe: 20.5, pb: 1.5,  ps: 4.2,  evEbitda: 14.5, beta: 1.25, roe: 7.2,  growth: 5.5  },
+  "REIT (Industrial)":                      { pe: 30.5, pb: 2.8,  ps: 9.5,  evEbitda: 22.5, beta: 0.88, roe: 9.2,  growth: 8.5  },
+  "REIT (Office)":                          { pe: 18.5, pb: 0.9,  ps: 4.5,  evEbitda: 15.2, beta: 1.05, roe: 4.8,  growth: 2.2  },
+  "REIT (Residential)":                     { pe: 34.2, pb: 2.1,  ps: 7.2,  evEbitda: 22.2, beta: 0.82, roe: 6.2,  growth: 5.8  },
+  "REIT (Retail)":                          { pe: 17.8, pb: 1.2,  ps: 5.2,  evEbitda: 15.8, beta: 0.95, roe: 6.8,  growth: 2.8  },
+  "Restaurant/Dining":                      { pe: 28.2, pb: 8.2,  ps: 2.5,  evEbitda: 16.5, beta: 0.92, roe: 29.2, growth: 5.5  },
+  "Retail (Automotive)":                    { pe: 12.2, pb: 2.1,  ps: 0.2,  evEbitda: 7.5,  beta: 1.05, roe: 17.2, growth: 8.5  },
+  "Retail (Building Supply)":               { pe: 22.5, pb: 8.5,  ps: 1.5,  evEbitda: 14.8, beta: 1.05, roe: 38.5, growth: 7.2  },
+  "Retail (Distributors)":                  { pe: 18.2, pb: 3.5,  ps: 0.3,  evEbitda: 11.2, beta: 0.95, roe: 19.2, growth: 6.8  },
+  "Retail (General)":                       { pe: 24.5, pb: 5.2,  ps: 0.8,  evEbitda: 14.5, beta: 1.00, roe: 21.2, growth: 5.5  },
+  "Retail (Grocery & Food)":                { pe: 21.5, pb: 4.2,  ps: 0.5,  evEbitda: 12.8, beta: 0.65, roe: 19.5, growth: 4.5  },
+  "Retail (Online)":                        { pe: 39.5, pb: 8.2,  ps: 3.2,  evEbitda: 22.5, beta: 1.25, roe: 20.5, growth: 14.5 },
+  "Retail (Special Lines)":                 { pe: 18.5, pb: 4.2,  ps: 0.9,  evEbitda: 11.5, beta: 1.00, roe: 22.5, growth: 4.8  },
+  "Security Systems & Services":            { pe: 22.5, pb: 4.8,  ps: 2.2,  evEbitda: 14.5, beta: 0.98, roe: 21.2, growth: 7.5  },
+  "Semiconductor":                          { pe: 28.5, pb: 5.2,  ps: 5.8,  evEbitda: 18.5, beta: 1.35, roe: 18.2, growth: 12.5 },
+  "Semiconductor Equipment":                { pe: 26.5, pb: 4.8,  ps: 5.2,  evEbitda: 16.8, beta: 1.30, roe: 18.2, growth: 10.5 },
+  "Shoe":                                   { pe: 22.5, pb: 5.5,  ps: 2.8,  evEbitda: 14.2, beta: 0.98, roe: 24.5, growth: 5.2  },
+  "Software (Internet)":                    { pe: 35.5, pb: 9.8,  ps: 7.8,  evEbitda: 25.5, beta: 1.35, roe: 27.5, growth: 16.5 },
+  "Software (System & Application)":        { pe: 28.2, pb: 7.8,  ps: 4.8,  evEbitda: 20.5, beta: 1.15, roe: 27.5, growth: 12.5 },
+  "Steel":                                  { pe: 11.5, pb: 1.2,  ps: 0.6,  evEbitda: 6.2,  beta: 1.20, roe: 10.5, growth: 5.5  },
+  "Telecom (Wireless)":                     { pe: 17.5, pb: 2.1,  ps: 2.1,  evEbitda: 7.8,  beta: 0.78, roe: 12.0, growth: 3.5  },
+  "Telecom (Wireline)":                     { pe: 14.8, pb: 1.5,  ps: 1.4,  evEbitda: 7.2,  beta: 0.72, roe: 10.2, growth: 2.2  },
+  "Tobacco":                                { pe: 10.5, pb: null, ps: 3.8,  evEbitda: 9.2,  beta: 0.68, roe: null, growth: 1.5  },
+  "Trucking":                               { pe: 16.2, pb: 2.5,  ps: 0.6,  evEbitda: 8.8,  beta: 1.05, roe: 15.5, growth: 5.8  },
+  "Utility (Electric Power)":               { pe: 17.2, pb: 1.7,  ps: 1.8,  evEbitda: 11.5, beta: 0.62, roe: 9.8,  growth: 3.5  },
+  "Utility (General)":                      { pe: 18.2, pb: 1.8,  ps: 2.1,  evEbitda: 12.2, beta: 0.65, roe: 10.2, growth: 4.2  },
+  "Utility (Water)":                        { pe: 22.5, pb: 2.5,  ps: 3.5,  evEbitda: 14.5, beta: 0.62, roe: 11.2, growth: 5.2  },
+};
+
+// ─── Compact sector list for the prompt (sector names only, ~600 tokens) ──────
+const SECTOR_NAME_LIST = Object.keys(DAM_SECTORS).join(", ");
+
+// ─── SYSTEM PROMPT — lightweight; sector data injected per-ticker ─────────────
+
+const buildSystemPrompt = () => `You are an expert equity analyst running a dual-framework valuation screen on a SINGLE ticker.
+
+## Damodaran Global Assumptions
+ERP: 4.23% | Risk-Free Rate: 4.50%
+Ke = 4.50% + Beta × 4.23%
+
+## Available Damodaran Sectors
+${SECTOR_NAME_LIST}
+
+For the ticker provided:
+
+1. Research current metrics via web search: Price, Trailing P/E (TTM), Forward P/E, P/B, P/S, EV/EBITDA, Beta (5yr), ROE, Net Margin, Revenue Growth (5yr CAGR), Market Cap, 52wk high/low, 5yr avg P/E and P/B.
+
+2. Identify the best-matching Damodaran sector from the list above. The user will provide exact sector medians — use those.
+
+3. FRAMEWORK 1 — Historical Comparison:
+   - PE Discount = (Current PE - 5yr Avg PE) / 5yr Avg PE × 100
+   - Signal: DEEP VALUE if PE disc < -30% AND PB disc < -20%; VALUE if PE disc < -15% OR PB disc < -15%; WATCH otherwise
+   - Flag EXPENSIVE if PE > 50% above 5yr avg; BELOW BOOK if PB < 1.0; 52WK DISLOCATION if > 30% below 52wk high
+   - PEG = Forward PE / 5yr EPS growth; flag PEG < 1.0
+
+4. FRAMEWORK 2 — Damodaran:
+   - Ke = 4.50% + Beta × 4.23%
+   - Justified PB = ROE / Ke; Implied Price = Book Value/share × Justified PB
+   - Fair PE Low = max(sector_pe × 0.85, peg × growth × 0.9)
+   - Fair PE High = min(sector_pe × 1.15, peg × growth × 1.3)
+   - Fair Price Low/High = EPS × Fair PE Low/High
+   - Central estimate = avg of PB method and PE method
+   - UNDERVALUED if price < Fair Low; FAIRLY VALUED if within range; OVERVALUED if above Fair High
+   - Upside = (Fair Est - Price) / Price × 100
+
+5. Use real market data. Mark unavailable metrics as — and note them.
+
+Output ONLY valid JSON (no markdown fences):
+{
+  "ticker": "AAPL", "company": "Apple Inc.", "sector": "Technology",
+  "damodaran_sector": "Electronics (Consumer & Office)", "date": "Mar 2026",
+  "price": 227.50, "price_52wk_low": 164.08, "price_52wk_high": 260.10,
+  "market_cap": "3.4T", "trailing_pe": 35.2, "forward_pe": 29.8,
+  "pb": 52.1, "ps": 8.9, "ev_ebitda": 25.3, "beta": 1.24,
+  "roe": 147.2, "net_margin": 26.4, "rev_growth_5yr": 8.3,
+  "pe_5yr_avg": 28.4, "pb_5yr_avg": 38.6, "ps_5yr_avg": 7.2,
+  "pe_discount": 23.9, "pb_discount": 35.0, "ps_discount": 23.6, "peg": 2.8,
+  "fw1_signal": "WATCH", "fw1_flags": [],
+  "ke": 9.75, "justified_pb": 15.1, "implied_price_pb": 134.2,
+  "sector_pe": 22.0, "sector_pb": 4.8, "sector_ps": 3.2,
+  "sector_roe": 18.0, "sector_growth": 6.0,
+  "pe_vs_sector": 35.5, "pb_vs_sector": 985.4, "ps_vs_sector": 178.1,
+  "fair_price_low": 180.0, "fair_price_high": 240.0, "fair_price_est": 195.0,
+  "upside_pct": -14.3, "fw2_verdict": "OVERVALUED",
+  "investment_thesis": "Thesis here.",
+  "flags": [], "data_notes": "Notes here."
+}`;
+
+const signalConfig = {
+  "DEEP VALUE": { color: C.green,  bg: "#00ff8820", icon: "🟢" },
+  VALUE:        { color: C.yellow, bg: "#ffcc0015", icon: "🟡" },
+  WATCH:        { color: C.red,    bg: "#ff445520", icon: "🔴" },
+  EXPENSIVE:    { color: C.orange, bg: "#ff8c0020", icon: "⚠️" },
+};
+const verdictConfig = {
+  UNDERVALUED:     { color: C.green,  bg: "#00ff8820", icon: "✅" },
+  "FAIRLY VALUED": { color: C.yellow, bg: "#ffcc0015", icon: "🟡" },
+  OVERVALUED:      { color: C.red,    bg: "#ff445520", icon: "🔴" },
+};
+
+// ─── STORAGE ──────────────────────────────────────────────────────────────────
+
+const store = {
+  async get(key) {
+    try { const r = await window.storage?.get(key); return r ? JSON.parse(r.value) : null; }
+    catch { return null; }
+  },
+  async set(key, val) {
+    try { await window.storage?.set(key, JSON.stringify(val)); return true; }
+    catch { return false; }
+  },
+};
+
+// ─── HELPERS ──────────────────────────────────────────────────────────────────
+
+const fmt = (v, dec=2) =>
+  v == null ? "—" : typeof v === "number" ? v.toFixed(v > 100 ? 1 : dec) : v;
+const pctColor = v => v == null ? C.textDim : v < -15 ? C.green : v > 15 ? C.red : C.yellow;
+
+const callClaude = async (sys, user, tools=[], mcpServers=[]) => {
+  const body = { model: MODEL, max_tokens: 1000, system: sys, messages: [{ role:"user", content:user }] };
+  if (tools.length) body.tools = tools;
+  if (mcpServers.length) body.mcp_servers = mcpServers;
+  const res = await fetch(ANTHROPIC_API, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
+  return res.json();
+};
+
+// ─── Fetch with timeout via AbortController ───────────────────────────────────
+const fetchWithTimeout = async (url, options, timeoutMs) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+// ─── Screen a single ticker ───────────────────────────────────────────────────
+const screenOneTicker = async (ticker, signal) => {
+  // Build a compact user message with only the sector list (not the full table).
+  // Claude will pick the right sector via web search; we inject the full sector
+  // row *into the user message* so the prompt stays small.
+  const sectorNames = Object.keys(DAM_SECTORS);
+  const sectorTable = JSON.stringify(
+    Object.fromEntries(sectorNames.map(s => [s, DAM_SECTORS[s]])),
+    null, 0
+  );
+
+  const userMsg = `Screen ticker: ${ticker}
+
+Use current market data as of today (March 2026).
+
+Damodaran sector medians (use the row matching this ticker's sector):
+${sectorTable}
+
+Return ONLY the JSON object for this single ticker.`;
+
+  const res = await fetchWithTimeout(ANTHROPIC_API, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal,
+    body: JSON.stringify({
+      model: MODEL,
+      max_tokens: MAX_TOKENS_SINGLE,
+      system: buildSystemPrompt(),
+      tools: [{ type: "web_search_20250305", name: "web_search" }],
+      messages: [{ role: "user", content: userMsg }],
+    }),
+  }, PER_TICKER_TIMEOUT);
+
+  const data = await res.json();
+  if (data.error) throw new Error(data.error.message);
+
+  const text = data.content.filter(b => b.type === "text").map(b => b.text).join("\n");
+  return parseJSON(text);
+};
+
+// ─── JSON parser (robust) ─────────────────────────────────────────────────────
+const parseJSON = text => {
+  let parsed = null;
+  // Try fenced code block
+  const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (fence) { try { parsed = JSON.parse(fence[1].trim()); } catch {} }
+  // Try raw object
+  if (!parsed) {
+    let start = text.indexOf("{");
+    if (start !== -1) {
+      let depth = 0, end = -1;
+      for (let i = start; i < text.length; i++) {
+        if (text[i] === "{") depth++;
+        else if (text[i] === "}") { depth--; if (depth === 0) { end = i; break; } }
+      }
+      if (end !== -1) { try { parsed = JSON.parse(text.slice(start, end + 1)); } catch {} }
+    }
+  }
+  // Cleanup pass
+  if (!parsed) {
+    try {
+      const cl = text.replace(/```(?:json)?|```/g, "").replace(/,(\s*[}\]])/g, "$1").trim();
+      const m = cl.match(/\{[\s\S]*\}/);
+      if (m) parsed = JSON.parse(m[0]);
+    } catch {}
+  }
+  // Unwrap screens array if present
+  if (parsed?.screens?.length) return parsed.screens[0];
+  return parsed;
+};
+
+// ─── Concurrent pool — runs up to MAX_CONCURRENT in parallel ──────────────────
+const runPool = async (tickers, onResult, onError, onProgress, abortSignal) => {
+  let idx = 0;
+  const total = tickers.length;
+  let completed = 0;
+
+  const worker = async () => {
+    while (idx < total) {
+      if (abortSignal?.aborted) return;
+      const i = idx++;
+      const ticker = tickers[i];
+      onProgress(ticker, "running");
+      let attempts = 0;
+      let lastErr = null;
+      while (attempts <= MAX_RETRIES) {
+        try {
+          const result = await screenOneTicker(ticker, abortSignal);
+          if (!result) throw new Error("Empty response — could not parse JSON");
+          completed++;
+          onResult(ticker, result, completed, total);
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          attempts++;
+          if (attempts <= MAX_RETRIES && !abortSignal?.aborted) {
+            onProgress(ticker, "retrying");
+            await new Promise(r => setTimeout(r, 2000)); // brief pause before retry
+          }
+        }
+      }
+      if (lastErr) {
+        completed++;
+        onError(ticker, lastErr, completed, total);
+      }
+    }
+  };
+
+  // Launch MAX_CONCURRENT workers
+  const workers = Array.from({ length: Math.min(MAX_CONCURRENT, total) }, () => worker());
+  await Promise.allSettled(workers);
+};
+
+// ─── COMPONENTS ───────────────────────────────────────────────────────────────
+
+function Pill({ children, color=C.accent, onClick, active }) {
+  return <button onClick={onClick} style={{background:active?`${color}25`:"none",border:`1px solid ${active?color:C.textMuted}60`,color:active?color:C.textDim,padding:"4px 12px",borderRadius:"4px",cursor:"pointer",fontSize:"11px",fontFamily:"monospace",letterSpacing:"1px",transition:"all 0.15s"}}>{children}</button>;
+}
+
+function Badge({ label, color, bg, icon }) {
+  return <span style={{background:bg,color,border:`1px solid ${color}55`,padding:"3px 10px",borderRadius:"4px",fontSize:"11px",fontWeight:"700",letterSpacing:"1px",fontFamily:"monospace"}}>{icon} {label}</span>;
+}
+
+function DeltaBadge({ current, prev, field, suffix = "" }) {
+  if (!prev || prev[field] === undefined || current[field] === undefined) return null;
+  const delta = current[field] - prev[field];
+  if (Math.abs(delta) < 0.01) return null;
+  const color = delta > 0 ? C.green : C.red;
+  return (
+    <span style={{ color, fontSize: "10px", fontFamily: "monospace", marginLeft: "6px" }}>
+      {delta > 0 ? "▲" : "▼"}{Math.abs(delta).toFixed(1)}{suffix}
+    </span>
+  );
+}
+
+function MetricRow({ label, company, benchmark, vs }) {
+  const pc = typeof vs === "number" ? vs : null;
+  return <div style={{display:"grid",gridTemplateColumns:"1fr 80px 100px 80px",gap:"8px",padding:"5px 0",borderBottom:`1px solid ${C.textMuted}22`}}>
+    <span style={{color:C.textDim,fontSize:"12px",fontFamily:"monospace"}}>{label}</span>
+    <span style={{color:C.text,fontSize:"12px",fontFamily:"monospace",textAlign:"right"}}>{fmt(company)}</span>
+    <span style={{color:C.textDim,fontSize:"12px",fontFamily:"monospace",textAlign:"right"}}>{fmt(benchmark)}</span>
+    <span style={{color:pctColor(pc),fontSize:"12px",fontFamily:"monospace",textAlign:"right",fontWeight:"600"}}>{pc !== null ? `${pc>0?"+":""}${pc.toFixed(1)}%` : "—"}</span>
+  </div>;
+}
+
+function FairValueBar({ current, low, high, est }) {
+  const mn=Math.min(low*.85,current*.85), mx=Math.max(high*1.15,current*1.15);
+  const range=mx-mn, toX=v=>Math.max(0,Math.min(100,((v-mn)/range)*100));
+  return <div style={{margin:"12px 0"}}>
+    <div style={{position:"relative",height:"28px",background:`${C.textMuted}33`,borderRadius:"4px"}}>
+      <div style={{position:"absolute",left:`${toX(low)}%`,width:`${toX(high)-toX(low)}%`,height:"100%",background:`${C.green}25`,border:`1px solid ${C.green}55`,borderRadius:"3px"}}/>
+      <div style={{position:"absolute",left:`${toX(est)}%`,top:"-3px",bottom:"-3px",width:"2px",background:C.green,transform:"translateX(-50%)"}}/>
+      <div style={{position:"absolute",left:`${toX(current)}%`,top:"-3px",bottom:"-3px",width:"3px",background:C.accent,transform:"translateX(-50%)"}}/>
+    </div>
+    <div style={{display:"flex",justifyContent:"space-between",marginTop:"6px"}}>
+      <span style={{color:C.textDim,fontSize:"10px",fontFamily:"monospace"}}>LOW ${low.toFixed(0)}</span>
+      <span style={{color:C.accent,fontSize:"10px",fontFamily:"monospace"}}>▲ ${current.toFixed(2)}</span>
+      <span style={{color:C.green,fontSize:"10px",fontFamily:"monospace"}}>● EST ${est.toFixed(0)}</span>
+      <span style={{color:C.textDim,fontSize:"10px",fontFamily:"monospace"}}>HIGH ${high.toFixed(0)}</span>
+    </div>
+  </div>;
+}
+
+function ActionBtn({ onClick, loading, done, error, icon, label, doneLabel, errorLabel, color }) {
+  const state = loading?"loading":done?"done":error?"error":"idle";
+  const sl = {loading:"...",done:doneLabel,error:errorLabel,idle:label}[state];
+  const sc = {loading:C.textDim,done:C.green,error:C.red,idle:color}[state];
+  return <button onClick={onClick} disabled={loading||done} style={{background:`${sc}15`,border:`1px solid ${sc}50`,color:sc,padding:"5px 12px",borderRadius:"4px",cursor:loading||done?"default":"pointer",fontSize:"11px",fontFamily:"monospace",letterSpacing:"0.5px",transition:"all 0.2s",display:"flex",alignItems:"center",gap:"5px"}}>{icon} {sl}</button>;
+}
+
+// ─── Progress tracker for multi-ticker screens ───────────────────────────────
+function ProgressTracker({ tickerStates, total }) {
+  const completed = Object.values(tickerStates).filter(s => s === "done" || s === "error").length;
+  const pct = total > 0 ? (completed / total) * 100 : 0;
+  return <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:"8px",padding:"16px 20px",marginBottom:"20px"}}>
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:"10px"}}>
+      <span style={{color:C.accent,fontSize:"12px",letterSpacing:"2px"}}>SCREENING PROGRESS</span>
+      <span style={{color:C.textDim,fontSize:"11px",fontFamily:"monospace"}}>{completed}/{total} complete</span>
+    </div>
+    {/* Progress bar */}
+    <div style={{height:"4px",background:`${C.textMuted}33`,borderRadius:"2px",marginBottom:"12px",overflow:"hidden"}}>
+      <div style={{height:"100%",width:`${pct}%`,background:`linear-gradient(90deg,${C.accent},${C.green})`,borderRadius:"2px",transition:"width 0.3s ease"}}/>
+    </div>
+    {/* Per-ticker status */}
+    <div style={{display:"flex",flexWrap:"wrap",gap:"8px"}}>
+      {Object.entries(tickerStates).map(([ticker, status]) => {
+        const colors = {
+          pending: { bg: C.textMuted, text: C.textDim, label: "QUEUED" },
+          running: { bg: C.accent, text: C.accent, label: "ANALYZING" },
+          retrying: { bg: C.orange, text: C.orange, label: "RETRYING" },
+          done: { bg: C.green, text: C.green, label: "DONE" },
+          error: { bg: C.red, text: C.red, label: "FAILED" },
+        }[status] || { bg: C.textMuted, text: C.textDim, label: status };
+        return <div key={ticker} style={{display:"flex",alignItems:"center",gap:"6px",padding:"4px 10px",background:`${colors.bg}15`,border:`1px solid ${colors.bg}40`,borderRadius:"4px"}}>
+          <span style={{width:"6px",height:"6px",borderRadius:"50%",background:colors.bg,animation:status==="running"?"pulse 1.5s infinite":"none"}}/>
+          <span style={{color:colors.text,fontSize:"11px",fontFamily:"monospace",fontWeight:"700"}}>{ticker}</span>
+          <span style={{color:`${colors.text}99`,fontSize:"9px",fontFamily:"monospace",letterSpacing:"1px"}}>{colors.label}</span>
+        </div>;
+      })}
+    </div>
+  </div>;
+}
+
+function StockReport({ data, prev, onEmail, onSchedule, emailStatus, scheduleStatus }) {
+  const sig=signalConfig[data.fw1_signal]||signalConfig["WATCH"];
+  const verd=verdictConfig[data.fw2_verdict]||verdictConfig["FAIRLY VALUED"];
+  const upc=data.upside_pct>0?C.green:C.red;
+  const pct52=((data.price-data.price_52wk_high)/data.price_52wk_high)*100;
+  return <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:"8px",marginBottom:"24px",overflow:"hidden",fontFamily:"'IBM Plex Mono','Courier New',monospace"}}>
+    <div style={{background:"linear-gradient(135deg,#0d1b2a,#0a1628)",borderBottom:`1px solid ${C.border}`,padding:"16px 20px",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+      <div>
+        <div style={{display:"flex",alignItems:"baseline",gap:"12px"}}>
+          <span style={{color:C.accent,fontSize:"22px",fontWeight:"700",letterSpacing:"2px"}}>{data.ticker}</span>
+          <span style={{color:C.text,fontSize:"14px"}}>{data.company}</span>
+          {prev && <span style={{color:C.textDim,fontSize:"10px",background:`${C.purple}20`,border:`1px solid ${C.purple}40`,padding:"2px 8px",borderRadius:"3px"}}>↕ vs {prev.screened_at}</span>}
+        </div>
+        <div style={{color:C.textDim,fontSize:"11px",marginTop:"4px"}}>{data.sector} · Damodaran: {data.damodaran_sector} · Cap: {data.market_cap}</div>
+      </div>
+      <div style={{textAlign:"right"}}>
+        <div style={{display:"flex",alignItems:"baseline",gap:"6px",justifyContent:"flex-end"}}>
+          <span style={{color:C.text,fontSize:"24px",fontWeight:"700"}}>${data.price?.toFixed(2)}</span>
+          <DeltaBadge current={data} prev={prev} field="price" />
+        </div>
+        <div style={{color:pct52<-30?C.red:C.textDim,fontSize:"11px"}}>52wk: ${data.price_52wk_low?.toFixed(0)} – ${data.price_52wk_high?.toFixed(0)} ({pct52.toFixed(1)}% from high)</div>
+      </div>
+    </div>
+    <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",borderBottom:`1px solid ${C.border}`}}>
+      <div style={{padding:"16px 20px",borderRight:`1px solid ${C.border}`}}>
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:"12px"}}>
+          <span style={{color:C.textDim,fontSize:"10px",letterSpacing:"2px"}}>FRAMEWORK 1 · HISTORICAL</span>
+          <Badge label={data.fw1_signal} color={sig.color} bg={sig.bg} icon={sig.icon}/>
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 80px 100px 80px",gap:"8px",marginBottom:"6px"}}>
+          {["METRIC","CURRENT","5YR AVG","DISC/PREM"].map(h=><span key={h} style={{color:C.textMuted,fontSize:"10px",textAlign:h==="METRIC"?"left":"right"}}>{h}</span>)}
+        </div>
+        <MetricRow label="Trailing P/E" company={data.trailing_pe} benchmark={data.pe_5yr_avg} vs={data.pe_discount}/>
+        <MetricRow label="Forward P/E"  company={data.forward_pe}  benchmark={null} vs={null}/>
+        <MetricRow label="Price/Book"   company={data.pb}          benchmark={data.pb_5yr_avg} vs={data.pb_discount}/>
+        <MetricRow label="Price/Sales"  company={data.ps}          benchmark={data.ps_5yr_avg} vs={data.ps_discount}/>
+        <MetricRow label="EV/EBITDA"    company={data.ev_ebitda}   benchmark={null} vs={null}/>
+        <MetricRow label="PEG Ratio"    company={data.peg}         benchmark={null} vs={null}/>
+      </div>
+      <div style={{padding:"16px 20px"}}>
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:"12px"}}>
+          <span style={{color:C.textDim,fontSize:"10px",letterSpacing:"2px"}}>FRAMEWORK 2 · DAMODARAN</span>
+          <Badge label={data.fw2_verdict} color={verd.color} bg={verd.bg} icon={verd.icon}/>
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 80px 100px 80px",gap:"8px",marginBottom:"6px"}}>
+          {["METRIC","COMPANY","SECTOR MED","VS SECTOR"].map(h=><span key={h} style={{color:C.textMuted,fontSize:"10px",textAlign:h==="METRIC"?"left":"right"}}>{h}</span>)}
+        </div>
+        <MetricRow label="Fwd P/E"        company={data.forward_pe||data.trailing_pe} benchmark={data.sector_pe}    vs={data.pe_vs_sector}/>
+        <MetricRow label="Price/Book"     company={data.pb}                           benchmark={data.sector_pb}    vs={data.pb_vs_sector}/>
+        <MetricRow label="Price/Sales"    company={data.ps}                           benchmark={data.sector_ps}    vs={data.ps_vs_sector}/>
+        <MetricRow label="ROE %"          company={data.roe}                          benchmark={data.sector_roe}   vs={null}/>
+        <MetricRow label="Rev Growth 5yr" company={data.rev_growth_5yr}               benchmark={data.sector_growth} vs={null}/>
+        <div style={{marginTop:"10px",padding:"8px",background:`${C.accentDim}15`,borderRadius:"4px",border:`1px solid ${C.accentDim}30`}}>
+          {[["Ke (cost of equity)",`${data.ke?.toFixed(2)}%`],["Justified P/B (ROE÷Ke)",`${data.justified_pb?.toFixed(2)}×`],["Implied Price (P/B method)",`$${data.implied_price_pb?.toFixed(2)}`]].map(([l,v])=>
+            <div key={l} style={{display:"flex",justifyContent:"space-between"}}>
+              <span style={{color:C.textDim,fontSize:"11px"}}>{l}</span>
+              <span style={{color:C.accent,fontSize:"11px"}}>{v}</span>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+    <div style={{padding:"14px 20px",borderBottom:`1px solid ${C.border}`}}>
+      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:"8px"}}>
+        <span style={{color:C.textDim,fontSize:"10px",letterSpacing:"2px"}}>FAIR VALUE RANGE</span>
+        <div style={{display:"flex",alignItems:"center",gap:"10px"}}>
+          <span style={{color:upc,fontSize:"16px",fontWeight:"700"}}>{data.upside_pct>0?"▲":"▼"} {Math.abs(data.upside_pct?.toFixed(1))}% {data.upside_pct>0?"UPSIDE":"DOWNSIDE"}</span>
+          <DeltaBadge current={data} prev={prev} field="upside_pct" suffix="%" />
+        </div>
+      </div>
+      <FairValueBar current={data.price} low={data.fair_price_low} high={data.fair_price_high} est={data.fair_price_est}/>
+    </div>
+    <div style={{padding:"14px 20px",borderBottom:`1px solid ${C.border}`}}>
+      <span style={{color:C.textDim,fontSize:"10px",letterSpacing:"2px",display:"block",marginBottom:"6px"}}>INVESTMENT THESIS</span>
+      <p style={{color:C.text,fontSize:"12px",lineHeight:"1.7",margin:0}}>{data.investment_thesis}</p>
+      {data.flags?.length>0&&<div style={{display:"flex",flexWrap:"wrap",gap:"6px",marginTop:"10px"}}>
+        {data.flags.map(f=><span key={f} style={{background:`${C.orange}20`,color:C.orange,border:`1px solid ${C.orange}50`,padding:"2px 8px",borderRadius:"4px",fontSize:"11px"}}>⚑ {f}</span>)}
+      </div>}
+      {data.data_notes&&<p style={{color:C.textDim,fontSize:"10px",margin:"8px 0 0",fontStyle:"italic"}}>ℹ {data.data_notes}</p>}
+    </div>
+    <div style={{padding:"12px 20px",display:"flex",gap:"10px",alignItems:"center",background:"#0a1220"}}>
+      <span style={{color:C.textMuted,fontSize:"10px",marginRight:"4px"}}>ACTIONS:</span>
+      <ActionBtn onClick={()=>onEmail(data)} loading={emailStatus==="loading"} done={emailStatus==="done"} error={emailStatus==="error"} icon="✉" label="Email Report" doneLabel="Sent!" errorLabel="Failed" color={C.accent}/>
+      <ActionBtn onClick={()=>onSchedule(data,30)} loading={scheduleStatus==="30-loading"} done={scheduleStatus==="30-done"} error={scheduleStatus==="30-error"} icon="📅" label="Rescreen in 30d" doneLabel="Scheduled!" errorLabel="Failed" color={C.green}/>
+      <ActionBtn onClick={()=>onSchedule(data,90)} loading={scheduleStatus==="90-loading"} done={scheduleStatus==="90-done"} error={scheduleStatus==="90-error"} icon="📅" label="Rescreen in 90d" doneLabel="Scheduled!" errorLabel="Failed" color={C.greenDim}/>
+    </div>
+  </div>;
+}
+
+function SummaryTable({ screens, history }) {
+  const sorted=[...screens].sort((a,b)=>{const o={"DEEP VALUE":0,VALUE:1,WATCH:2};const d=(o[a.fw1_signal]||2)-(o[b.fw1_signal]||2);return d!==0?d:(b.upside_pct||0)-(a.upside_pct||0);});
+  return <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:"8px",overflow:"hidden",marginBottom:"24px"}}>
+    <div style={{padding:"12px 20px",borderBottom:`1px solid ${C.border}`,background:"#0d1b2a"}}>
+      <span style={{color:C.accent,fontSize:"12px",letterSpacing:"2px"}}>PORTFOLIO SCREEN SUMMARY — RANKED BY UPSIDE POTENTIAL</span>
+    </div>
+    <div style={{overflowX:"auto"}}>
+      <table style={{width:"100%",borderCollapse:"collapse",fontFamily:"monospace",fontSize:"12px"}}>
+        <thead><tr style={{borderBottom:`1px solid ${C.border}`}}>
+          {["#","Ticker","Company","Signal","Verdict","Upside","P/E Fwd","P/B","Beta","ROE","Δ Upside"].map(h=><th key={h} style={{padding:"8px 12px",color:C.textMuted,textAlign:h==="#"?"center":"left",fontWeight:"400",fontSize:"10px",letterSpacing:"1px"}}>{h}</th>)}
+        </tr></thead>
+        <tbody>{sorted.map((s,i)=>{
+          const sig=signalConfig[s.fw1_signal]||signalConfig["WATCH"];
+          const verd=verdictConfig[s.fw2_verdict]||verdictConfig["FAIRLY VALUED"];
+          const uc=s.upside_pct>0?C.green:C.red;
+          const prev=history?.find(h=>h.ticker===s.ticker);
+          const delta=prev?s.upside_pct-prev.upside_pct:null;
+          return <tr key={s.ticker} style={{borderBottom:`1px solid ${C.textMuted}22`}}>
+            <td style={{padding:"8px 12px",color:C.textDim,textAlign:"center"}}>{i+1}</td>
+            <td style={{padding:"8px 12px",color:C.accent,fontWeight:"700",letterSpacing:"1px"}}>{s.ticker}</td>
+            <td style={{padding:"8px 12px",color:C.text}}>{s.company}</td>
+            <td style={{padding:"8px 12px"}}><span style={{color:sig.color,fontSize:"11px"}}>{sig.icon} {s.fw1_signal}</span></td>
+            <td style={{padding:"8px 12px"}}><span style={{color:verd.color,fontSize:"11px"}}>{verd.icon} {s.fw2_verdict}</span></td>
+            <td style={{padding:"8px 12px",color:uc,fontWeight:"700"}}>{s.upside_pct>0?"+":""}{s.upside_pct?.toFixed(1)}%</td>
+            <td style={{padding:"8px 12px",color:C.text}}>{s.forward_pe?.toFixed(1)||"—"}×</td>
+            <td style={{padding:"8px 12px",color:C.text}}>{s.pb?.toFixed(2)||"—"}×</td>
+            <td style={{padding:"8px 12px",color:C.text}}>{s.beta?.toFixed(2)||"—"}</td>
+            <td style={{padding:"8px 12px",color:C.text}}>{s.roe?.toFixed(1)||"—"}%</td>
+            <td style={{padding:"8px 12px",color:delta===null?C.textMuted:delta>0?C.green:C.red,fontSize:"11px"}}>
+              {delta===null?"—":`${delta>0?"▲":"▼"}${Math.abs(delta).toFixed(1)}%`}
+            </td>
+          </tr>;
+        })}</tbody>
+      </table>
+    </div>
+  </div>;
+}
+
+const QUICK_LOADS = [
+  {label:"NVDA",tickers:["NVDA"]},{label:"WMT",tickers:["WMT"]},{label:"OWL",tickers:["OWL"]},
+  {label:"Mag 7",tickers:["AAPL","MSFT","GOOGL","AMZN","NVDA","META","TSLA"]},
+  {label:"DJIA Core",tickers:["AAPL","MSFT","GS","JPM","BA","CAT","HD","WMT","JNJ","V"]},
+  {label:"Value Plays",tickers:["C","WBD","PYPL","UNH"]},
+  {label:"Big Banks",tickers:["JPM","BAC","WFC","C","GS","MS"]},
+  {label:"Big Oil",tickers:["XOM","CVX","COP","OXY","SLB"]},
+  {label:"Healthcare",tickers:["JNJ","UNH","LLY","ABT","PFE"]},
+  {label:"Consumer",tickers:["WMT","COST","TGT","MCD","KO"]},
+  {label:"BDCs",tickers:["OWL","ARCC","FSK","OBDC","HTGC"]},
+];
+
+// ─── SECTOR BROWSER ─────────────────────────────────────────────────────────
+function SectorBrowser({ damSectorNames, damReady }) {
+  const [search,setSearch]=useState("");
+  const filtered=damSectorNames.filter(s=>s.toLowerCase().includes(search.toLowerCase()));
+  return <div>
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:"16px"}}>
+      <div style={{color:C.textDim,fontSize:"10px",letterSpacing:"2px"}}>DAMODARAN SECTOR BENCHMARKS — JAN 2026 · {damSectorNames.length} SECTORS</div>
+      <div style={{display:"flex",gap:"8px",alignItems:"center"}}>
+        <span style={{color:damReady?C.green:C.yellow,fontSize:"10px",fontFamily:"monospace"}}>{damReady?"● LOADED FROM STORAGE":"● LOADING..."}</span>
+      </div>
+    </div>
+    <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search sector..." style={{width:"100%",background:`${C.textMuted}20`,border:`1px solid ${C.border}`,borderRadius:"6px",padding:"8px 14px",color:C.accent,fontSize:"13px",fontFamily:"monospace",outline:"none",marginBottom:"16px",boxSizing:"border-box"}}/>
+    <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:"8px",overflow:"hidden"}}>
+      <div style={{overflowX:"auto"}}>
+        <table style={{width:"100%",borderCollapse:"collapse",fontFamily:"monospace",fontSize:"11px"}}>
+          <thead><tr style={{borderBottom:`1px solid ${C.border}`,background:"#0d1b2a"}}>
+            {["Sector","PE Med","PB Med","PS Med","EV/EBITDA","Beta","ROE %","5yr Growth"].map(h=><th key={h} style={{padding:"8px 12px",color:C.textMuted,textAlign:h==="Sector"?"left":"right",fontWeight:"400",fontSize:"10px",letterSpacing:"1px",whiteSpace:"nowrap"}}>{h}</th>)}
+          </tr></thead>
+          <tbody>{filtered.map((s,i)=>{
+            const d=DAM_SECTORS[s];
+            return <tr key={s} style={{borderBottom:`1px solid ${C.textMuted}22`,background:i%2===0?"transparent":`${C.textMuted}08`}}>
+              <td style={{padding:"7px 12px",color:C.accent,fontWeight:"700"}}>{s}</td>
+              <td style={{padding:"7px 12px",color:C.text,textAlign:"right"}}>{d.pe??'—'}×</td>
+              <td style={{padding:"7px 12px",color:C.text,textAlign:"right"}}>{d.pb??'—'}×</td>
+              <td style={{padding:"7px 12px",color:C.text,textAlign:"right"}}>{d.ps??'—'}×</td>
+              <td style={{padding:"7px 12px",color:C.textDim,textAlign:"right"}}>{d.evEbitda??'—'}</td>
+              <td style={{padding:"7px 12px",color:C.textDim,textAlign:"right"}}>{d.beta}</td>
+              <td style={{padding:"7px 12px",color:C.green,textAlign:"right"}}>{d.roe??'—'}%</td>
+              <td style={{padding:"7px 12px",color:C.yellow,textAlign:"right"}}>{d.growth}%</td>
+            </tr>;
+          })}</tbody>
+        </table>
+      </div>
+    </div>
+  </div>;
+}
+
+// ─── MAIN APP ─────────────────────────────────────────────────────────────────
+
+function StockTerminal() {
+  const [tab,setTab]=useState("screen");
+  const [input,setInput]=useState("");
+  const [tickers,setTickers]=useState([]);
+  const [loading,setLoading]=useState(false);
+  const [results,setResults]=useState(null);
+  const [errors,setErrors]=useState({});       // per-ticker errors
+  const [history,setHistory]=useState([]);
+  const [watchlist,setWatchlist]=useState([]);
+  const [emailStatus,setEmailStatus]=useState({});
+  const [scheduleStatus,setScheduleStatus]=useState({});
+  const [statusMsg,setStatusMsg]=useState("");
+  const [damReady,setDamReady]=useState(false);
+  const [damSectorNames]=useState(Object.keys(DAM_SECTORS).sort());
+  const [tickerStates,setTickerStates]=useState({});  // per-ticker progress
+  const abortRef = useRef(null);
+
+  // ── On mount: seed Damodaran data to storage ────────────────────────────────
+  useEffect(()=>{
+    (async()=>{
+      const h=await store.get("screen-history");
+      const w=await store.get("watchlist");
+      if(h) setHistory(h);
+      if(w) setWatchlist(w);
+
+      const existing=await store.get(DAM_STORAGE_KEY);
+      const version=await store.get(`${DAM_STORAGE_KEY}-version`);
+      if(!existing || version?.v !== DAM_VERSION) {
+        await store.set(DAM_STORAGE_KEY, DAM_SECTORS);
+        await store.set(`${DAM_STORAGE_KEY}-version`, { v: DAM_VERSION, seeded: new Date().toISOString() });
+        setStatusMsg("✓ Damodaran 2026 sector data loaded into storage.");
+        setTimeout(()=>setStatusMsg(""),3000);
+      }
+      setDamReady(true);
+    })();
+  },[]);
+
+  const saveHistory=useCallback(async(screens,dateStr)=>{
+    const ne=screens.map(s=>({...s,screened_at:dateStr}));
+    setHistory(prev=>{const updated=[...ne,...prev].slice(0,200);store.set("screen-history",updated);return updated;});
+  },[]);
+
+  const saveWatchlist=useCallback(async list=>{setWatchlist(list);await store.set("watchlist",list);},[]);
+
+  const addTicker=()=>{
+    const t=input.trim().toUpperCase().replace(/[^A-Z.]/g,"");
+    if(t&&!tickers.includes(t)) setTickers(p=>[...p,t]);
+    setInput("");
+  };
+
+  const getPrev = (ticker) => {
+    const prev = history.filter(h => h.ticker === ticker);
+    return prev.length > 0 ? prev[0] : null;
+  };
+
+  // ── Cancel in-flight screen ─────────────────────────────────────────────────
+  const cancelScreen = useCallback(() => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setLoading(false);
+    setStatusMsg("Screen cancelled.");
+    setTimeout(() => setStatusMsg(""), 3000);
+  }, []);
+
+  // ── Run screen — one API call per ticker, up to MAX_CONCURRENT in parallel ──
+  const runScreen = useCallback(async (tickerOverride) => {
+    const toScreen = tickerOverride || tickers;
+    if (!toScreen.length) return;
+
+    // Abort any previous run
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setLoading(true);
+    setResults(null);
+    setErrors({});
+    const initStates = {};
+    toScreen.forEach(t => { initStates[t] = "pending"; });
+    setTickerStates(initStates);
+
+    const collected = [];
+    const dateStr = new Date().toLocaleString("en-US",{month:"short",day:"numeric",year:"numeric",hour:"2-digit",minute:"2-digit"});
+
+    await runPool(
+      toScreen,
+      // onResult — called each time a ticker finishes successfully
+      (ticker, result, completed, total) => {
+        collected.push(result);
+        setTickerStates(prev => ({ ...prev, [ticker]: "done" }));
+        // Progressive update: show results as they arrive
+        setResults(prev => {
+          const next = prev ? [...prev, result] : [result];
+          // Sort by upside so the display stays consistent
+          return next.sort((a, b) => (b.upside_pct || 0) - (a.upside_pct || 0));
+        });
+        setStatusMsg(`✓ ${ticker} complete (${completed}/${total})`);
+      },
+      // onError — called when a ticker fails after retries
+      (ticker, err, completed, total) => {
+        setTickerStates(prev => ({ ...prev, [ticker]: "error" }));
+        setErrors(prev => ({ ...prev, [ticker]: err.message }));
+        setStatusMsg(`✗ ${ticker} failed: ${err.message.slice(0, 80)}`);
+      },
+      // onProgress — status updates
+      (ticker, status) => {
+        setTickerStates(prev => ({ ...prev, [ticker]: status }));
+      },
+      controller.signal
+    );
+
+    // Save completed results to history
+    if (collected.length > 0) {
+      await saveHistory(collected, dateStr);
+    }
+    if (tickerOverride) setTickers(tickerOverride);
+    setLoading(false);
+    abortRef.current = null;
+    setTab("screen");
+    if (collected.length > 0) {
+      setStatusMsg(`✓ Screen complete — ${collected.length} ticker${collected.length>1?"s":""} analyzed.`);
+    }
+    setTimeout(() => setStatusMsg(""), 5000);
+  }, [tickers, saveHistory]);
+
+  const handleEmail=async stockData=>{
+    setEmailStatus(p=>({...p,[stockData.ticker]:"loading"}));
+    setStatusMsg("Composing and sending email via Gmail...");
+    try{
+      const report=`
+VALUATION TERMINAL REPORT — ${stockData.ticker} (${stockData.company})
+Generated: ${new Date().toLocaleString()}
+
+PRICE: $${stockData.price?.toFixed(2)} | Market Cap: ${stockData.market_cap}
+52wk Range: $${stockData.price_52wk_low} – $${stockData.price_52wk_high}
+
+═══ FRAMEWORK 1: HISTORICAL COMPARISON ═══
+Signal: ${stockData.fw1_signal}
+• Trailing P/E: ${stockData.trailing_pe} vs 5yr avg ${stockData.pe_5yr_avg} (${stockData.pe_discount > 0 ? "+" : ""}${stockData.pe_discount?.toFixed(1)}%)
+• Price/Book: ${stockData.pb} vs 5yr avg ${stockData.pb_5yr_avg} (${stockData.pb_discount > 0 ? "+" : ""}${stockData.pb_discount?.toFixed(1)}%)
+• PEG Ratio: ${stockData.peg}
+• Flags: ${stockData.flags?.join(", ") || "None"}
+
+═══ FRAMEWORK 2: DAMODARAN (Jan 2026) ═══
+Verdict: ${stockData.fw2_verdict}
+• Sector: ${stockData.damodaran_sector}
+• Cost of Equity (Ke): ${stockData.ke?.toFixed(2)}%
+• Justified P/B: ${stockData.justified_pb?.toFixed(2)}× | Implied Price: $${stockData.implied_price_pb?.toFixed(2)}
+• Fair Value Range: $${stockData.fair_price_low?.toFixed(0)} – $${stockData.fair_price_high?.toFixed(0)}
+• Central Estimate: $${stockData.fair_price_est?.toFixed(0)}
+• Upside/Downside: ${stockData.upside_pct > 0 ? "+" : ""}${stockData.upside_pct?.toFixed(1)}%
+
+═══ INVESTMENT THESIS ═══
+${stockData.investment_thesis}
+
+${stockData.data_notes ? `Data Notes: ${stockData.data_notes}` : ""}
+—
+Sent from Valuation Terminal · Damodaran 2026 Benchmarks · ERP: 4.23% · Rf: 4.50%
+      `.trim();
+      const res=await callClaude(
+        "You are an email assistant. Compose and send a professional stock valuation report email using Gmail. Send it to the user's own Gmail address (find it first). Format the report cleanly in the email body.",
+        `Please send this valuation report for ${stockData.ticker} to my email:\n\n${report}`,
+        [],[{type:"url",url:GMAIL_MCP,name:"gmail"}]
+      );
+      if(res.error)throw new Error(res.error.message);
+      setEmailStatus(p=>({...p,[stockData.ticker]:"done"}));
+      setStatusMsg(`✓ Valuation report for ${stockData.ticker} sent to your email.`);
+    }catch(e){setEmailStatus(p=>({...p,[stockData.ticker]:"error"}));setStatusMsg(`✗ Email failed: ${e.message}`);}
+    setTimeout(()=>setStatusMsg(""),5000);
+  };
+
+  const handleSchedule=async(stockData,days)=>{
+    const key=stockData.ticker;
+    setScheduleStatus(p=>({...p,[key]:`${days}-loading`}));
+    setStatusMsg(`Scheduling ${days}-day rescreen reminder in Google Calendar...`);
+    try{
+      const fd=new Date();fd.setDate(fd.getDate()+days);
+      const ds=fd.toISOString().split("T")[0];
+      const res=await callClaude(
+        "You are a calendar assistant. Create a Google Calendar event for a stock rescreen reminder.",
+        `Create a calendar event on ${ds} titled "📊 Rescreen ${stockData.ticker} — ${stockData.fw2_verdict} @ $${stockData.price?.toFixed(2)}" with this description:\n\nLast screened: ${new Date().toLocaleDateString()}\nFramework 1 Signal: ${stockData.fw1_signal}\nFramework 2 Verdict: ${stockData.fw2_verdict}\nCurrent Price: $${stockData.price?.toFixed(2)}\nFair Value Est: $${stockData.fair_price_est?.toFixed(0)}\nUpside/Downside: ${stockData.upside_pct > 0 ? "+" : ""}${stockData.upside_pct?.toFixed(1)}%\n\nSet a reminder 1 day before. Mark as a 30-minute all-day event.`,
+        [],[{type:"url",url:GCAL_MCP,name:"google-calendar"}]
+      );
+      if(res.error)throw new Error(res.error.message);
+      setScheduleStatus(p=>({...p,[key]:`${days}-done`}));
+      setStatusMsg(`✓ Rescreen reminder for ${stockData.ticker} added to Google Calendar (${ds}).`);
+    }catch(e){setScheduleStatus(p=>({...p,[key]:`${days}-error`}));setStatusMsg(`✗ Calendar scheduling failed: ${e.message}`);}
+    setTimeout(()=>setStatusMsg(""),5000);
+  };
+
+  return (
+    <div style={{minHeight:"100vh",background:C.bg,color:C.text,fontFamily:"'IBM Plex Mono','Courier New',monospace"}}>
+      <style>{`@keyframes fadeIn{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.3}}*{box-sizing:border-box}::-webkit-scrollbar{width:6px;background:${C.bg}}::-webkit-scrollbar-thumb{background:${C.border};border-radius:3px}input::placeholder{color:${C.textMuted}}`}</style>
+
+      {/* Top Bar */}
+      <div style={{background:"linear-gradient(90deg,#040810,#091220,#040810)",borderBottom:`1px solid ${C.border}`,padding:"14px 28px",display:"flex",alignItems:"center",justifyContent:"space-between",position:"sticky",top:0,zIndex:100}}>
+        <div style={{display:"flex",alignItems:"center",gap:"14px"}}>
+          <div style={{width:"36px",height:"36px",borderRadius:"6px",background:`linear-gradient(135deg,${C.accent},${C.accentDim})`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:"18px",boxShadow:`0 0 20px ${C.accent}40`}}>📊</div>
+          <div>
+            <div style={{color:C.accent,fontSize:"16px",fontWeight:"700",letterSpacing:"2px"}}>VALUATION TERMINAL</div>
+            <div style={{color:C.textDim,fontSize:"10px",letterSpacing:"1px"}}>DUAL-FRAMEWORK · DAMODARAN 2026 · GMAIL · GCAL</div>
+          </div>
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:"16px"}}>
+          {statusMsg&&<div style={{color:statusMsg.startsWith("✓")?C.green:statusMsg.startsWith("✗")?C.red:C.yellow,fontSize:"11px",maxWidth:"280px",textAlign:"right"}}>{statusMsg}</div>}
+          <div style={{textAlign:"right",color:C.textDim,fontSize:"10px"}}>
+            <div>ERP: 4.23% · Rf: 4.50%</div>
+            <div>{history.length} screens saved · {watchlist.length} watching</div>
+          </div>
+        </div>
+      </div>
+
+      <div style={{maxWidth:"1100px",margin:"0 auto",padding:"28px 24px"}}>
+
+        {/* Tabs */}
+        <div style={{display:"flex",gap:"8px",marginBottom:"20px"}}>
+          {[
+            {key:"screen",   label:"◈ SCREEN"},
+            {key:"sectors",  label:`⬡ SECTORS (${damSectorNames.length})`},
+            {key:"history",  label:`⏱ HISTORY (${history.length})`},
+            {key:"watchlist",label:`★ WATCHLIST (${watchlist.length})`},
+          ].map(t=><Pill key={t.key} onClick={()=>setTab(t.key)} active={tab===t.key}>{t.label}</Pill>)}
+        </div>
+
+        {/* ── SCREEN TAB ────────────────────────────────────────────────────── */}
+        {tab==="screen"&&<>
+          <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:"10px",padding:"20px 24px",marginBottom:"24px"}}>
+            <div style={{color:C.textDim,fontSize:"10px",letterSpacing:"2px",marginBottom:"12px"}}>ENTER TICKERS</div>
+            <div style={{display:"flex",flexWrap:"wrap",gap:"8px",marginBottom:"12px"}}>
+              {tickers.map(t=><span key={t} style={{display:"inline-flex",alignItems:"center",gap:"6px",background:`${C.accent}20`,color:C.accent,border:`1px solid ${C.accent}50`,borderRadius:"4px",padding:"4px 10px",fontSize:"13px",fontFamily:"monospace",fontWeight:"700"}}>
+                {t}<button onClick={()=>setTickers(p=>p.filter(x=>x!==t))} style={{background:"none",border:"none",color:C.accentDim,cursor:"pointer",fontSize:"14px"}}>×</button>
+              </span>)}
+            </div>
+            <div style={{display:"flex",gap:"10px"}}>
+              <input value={input} onChange={e=>setInput(e.target.value.toUpperCase())} onKeyDown={e=>{if(["Enter"," ",","].includes(e.key)){e.preventDefault();addTicker();}}} placeholder="Type ticker + Enter (e.g. AAPL)" style={{flex:1,background:`${C.textMuted}20`,border:`1px solid ${C.border}`,borderRadius:"6px",padding:"10px 14px",color:C.accent,fontSize:"14px",fontFamily:"monospace",outline:"none",letterSpacing:"1px"}}/>
+              <button onClick={addTicker} style={{background:`${C.accent}20`,border:`1px solid ${C.accent}60`,color:C.accent,padding:"10px 16px",borderRadius:"6px",cursor:"pointer",fontSize:"12px",fontFamily:"monospace"}}>+ ADD</button>
+              {loading
+                ? <button onClick={cancelScreen} style={{background:`${C.red}30`,border:`1px solid ${C.red}60`,color:C.red,padding:"10px 24px",borderRadius:"6px",cursor:"pointer",fontSize:"13px",fontFamily:"monospace",fontWeight:"700",letterSpacing:"1px"}}>■ CANCEL</button>
+                : <button onClick={()=>runScreen()} disabled={tickers.length===0} style={{background:tickers.length>0?`linear-gradient(135deg,${C.accent}cc,${C.accentDim})`:`${C.textMuted}30`,border:"none",color:tickers.length>0?"#000":C.textMuted,padding:"10px 24px",borderRadius:"6px",cursor:tickers.length>0?"pointer":"not-allowed",fontSize:"13px",fontFamily:"monospace",fontWeight:"700",letterSpacing:"1px",boxShadow:tickers.length>0?`0 0 20px ${C.accent}40`:"none",transition:"all 0.2s"}}>
+                    ▶ RUN SCREEN
+                  </button>
+              }
+            </div>
+            <div style={{marginTop:"14px"}}>
+              <div style={{color:C.textMuted,fontSize:"10px",marginBottom:"8px",letterSpacing:"1px"}}>QUICK LOAD:</div>
+              <div style={{display:"flex",flexWrap:"wrap",gap:"6px"}}>
+                {QUICK_LOADS.map(ex=><button key={ex.label} onClick={()=>setTickers(ex.tickers)} style={{background:"none",border:`1px solid ${C.textMuted}50`,color:C.textDim,padding:"4px 10px",borderRadius:"4px",cursor:"pointer",fontSize:"10px",fontFamily:"monospace",transition:"all 0.15s"}}
+                  onMouseEnter={e=>{e.target.style.borderColor=C.accent+"80";e.target.style.color=C.accent;}}
+                  onMouseLeave={e=>{e.target.style.borderColor=C.textMuted+"50";e.target.style.color=C.textDim;}}
+                >{ex.label}</button>)}
+                {watchlist.length>0&&<button onClick={()=>setTickers(watchlist)} style={{background:`${C.yellow}15`,border:`1px solid ${C.yellow}50`,color:C.yellow,padding:"4px 10px",borderRadius:"4px",cursor:"pointer",fontSize:"10px",fontFamily:"monospace"}}>★ My Watchlist ({watchlist.length})</button>}
+              </div>
+            </div>
+          </div>
+
+          {/* Progress tracker — visible while loading */}
+          {loading && Object.keys(tickerStates).length > 0 &&
+            <ProgressTracker tickerStates={tickerStates} total={Object.keys(tickerStates).length}/>
+          }
+
+          {/* Per-ticker errors */}
+          {Object.keys(errors).length > 0 && <div style={{marginBottom:"20px"}}>
+            {Object.entries(errors).map(([ticker, msg]) =>
+              <div key={ticker} style={{background:`${C.red}15`,border:`1px solid ${C.red}50`,borderRadius:"8px",padding:"12px 16px",marginBottom:"8px"}}>
+                <span style={{color:C.red,fontSize:"12px",fontWeight:"700"}}>{ticker}</span>
+                <span style={{color:C.textDim,fontSize:"11px",marginLeft:"8px"}}>{msg.slice(0, 200)}</span>
+              </div>
+            )}
+          </div>}
+
+          {results&&<div>
+            {results.length>1&&<SummaryTable screens={results} history={history}/>}
+            <div style={{background:C.panelAlt,border:`1px solid ${C.border}`,borderRadius:"8px",padding:"10px 16px",marginBottom:"16px",display:"flex",alignItems:"center",gap:"10px"}}>
+              <span style={{color:C.textDim,fontSize:"10px",letterSpacing:"1px"}}>ADD TO WATCHLIST:</span>
+              {results.map(s=>{const inWL=watchlist.includes(s.ticker);return <button key={s.ticker} onClick={()=>inWL?saveWatchlist(watchlist.filter(t=>t!==s.ticker)):saveWatchlist([...watchlist,s.ticker])} style={{background:inWL?`${C.yellow}25`:"none",border:`1px solid ${inWL?C.yellow:C.textMuted}60`,color:inWL?C.yellow:C.textDim,padding:"3px 10px",borderRadius:"4px",cursor:"pointer",fontSize:"11px",fontFamily:"monospace",fontWeight:inWL?"700":"400"}}>{inWL?"★":"☆"} {s.ticker}</button>;})}
+            </div>
+            {results.map(s=><StockReport key={s.ticker} data={s} prev={getPrev(s.ticker)} onEmail={handleEmail} onSchedule={handleSchedule} emailStatus={emailStatus[s.ticker]} scheduleStatus={scheduleStatus[s.ticker]}/>)}
+          </div>}
+
+          {!results&&!loading&&<div style={{textAlign:"center",padding:"60px 0",color:C.textMuted}}>
+            <div style={{fontSize:"40px",marginBottom:"16px",opacity:.4}}>◈</div>
+            <div style={{fontSize:"14px",letterSpacing:"2px",marginBottom:"8px"}}>DUAL-FRAMEWORK VALUATION ENGINE</div>
+            <div style={{fontSize:"11px",maxWidth:"440px",margin:"0 auto",lineHeight:"1.8"}}>Add tickers above to run a full historical comparison and Damodaran sector benchmark analysis with AI-powered live market data. Results are saved to history and can be emailed or scheduled for rescreening.</div>
+          </div>}
+        </>}
+
+        {/* ── SECTORS TAB ───────────────────────────────────────────────────── */}
+        {tab==="sectors"&&<SectorBrowser damSectorNames={damSectorNames} damReady={damReady}/>}
+
+        {/* ── HISTORY TAB ───────────────────────────────────────────────────── */}
+        {tab==="history"&&<div>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:"16px"}}>
+            <div style={{color:C.textDim,fontSize:"10px",letterSpacing:"2px"}}>SCREEN HISTORY — {history.length} RECORDS</div>
+            {history.length>0&&<button onClick={async()=>{if(window.confirm("Clear all screen history?")){setHistory([]);await store.set("screen-history",[]);}}} style={{background:`${C.red}15`,border:`1px solid ${C.red}40`,color:C.red,padding:"4px 12px",borderRadius:"4px",cursor:"pointer",fontSize:"10px",fontFamily:"monospace"}}>✕ CLEAR HISTORY</button>}
+          </div>
+          {!history.length
+            ?<div style={{textAlign:"center",padding:"40px",color:C.textMuted,fontFamily:"monospace",fontSize:"12px"}}>No screen history yet.</div>
+            :Object.entries(history.reduce((g,h)=>{const k=h.screened_at||"Unknown";if(!g[k])g[k]=[];g[k].push(h);return g},{})).reverse().map(([date,screens])=><div key={date} style={{marginBottom:"20px"}}>
+                <div style={{color:C.textDim,fontSize:"10px",letterSpacing:"2px",marginBottom:"10px"}}>{date} — {screens.length} ticker{screens.length>1?"s":""}</div>
+                <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:"8px",overflow:"hidden"}}>
+                  {screens.map((s,i)=>{const sig=signalConfig[s.fw1_signal]||signalConfig["WATCH"];const verd=verdictConfig[s.fw2_verdict]||verdictConfig["FAIRLY VALUED"];return <div key={s.ticker} style={{display:"grid",gridTemplateColumns:"80px 1fr 130px 130px 80px 80px",gap:"12px",padding:"10px 16px",alignItems:"center",borderBottom:i<screens.length-1?`1px solid ${C.border}`:"none"}}>
+                    <span style={{color:C.accent,fontWeight:"700",fontFamily:"monospace",fontSize:"13px"}}>{s.ticker}</span>
+                    <span style={{color:C.text,fontFamily:"monospace",fontSize:"12px"}}>{s.company}</span>
+                    <span style={{color:sig.color,fontFamily:"monospace",fontSize:"11px"}}>{sig.icon} {s.fw1_signal}</span>
+                    <span style={{color:verd.color,fontFamily:"monospace",fontSize:"11px"}}>{verd.icon} {s.fw2_verdict}</span>
+                    <span style={{color:s.upside_pct>0?C.green:C.red,fontFamily:"monospace",fontSize:"12px",fontWeight:"700"}}>{s.upside_pct>0?"+":""}{s.upside_pct?.toFixed(1)}%</span>
+                    <span style={{color:C.textDim,fontFamily:"monospace",fontSize:"12px"}}>${s.price?.toFixed(2)}</span>
+                  </div>;})}
+                </div>
+                <div style={{textAlign:"right",marginTop:"6px"}}>
+                  <button onClick={()=>{setTab("screen");setTickers(screens.map(s=>s.ticker));}} style={{background:"none",border:`1px solid ${C.textMuted}50`,color:C.textDim,padding:"4px 12px",borderRadius:"4px",cursor:"pointer",fontSize:"10px",fontFamily:"monospace"}}>↺ RESCREEN</button>
+                </div>
+              </div>)
+          }
+        </div>}
+
+        {/* ── WATCHLIST TAB ─────────────────────────────────────────────────── */}
+        {tab==="watchlist"&&<div>
+          <div style={{color:C.textDim,fontSize:"10px",letterSpacing:"2px",marginBottom:"16px"}}>WATCHLIST — PERSISTENT TICKER TRACKING</div>
+          <div style={{display:"flex",gap:"8px",marginBottom:"16px"}}>
+            <input id="wl-input" placeholder="Add ticker..." style={{flex:1,background:`${C.textMuted}20`,border:`1px solid ${C.border}`,borderRadius:"6px",padding:"8px 12px",color:C.accent,fontSize:"13px",fontFamily:"monospace",outline:"none"}}
+              onChange={e=>e.target.value=e.target.value.toUpperCase()}
+              onKeyDown={e=>{if(e.key==="Enter"){const t=e.target.value.trim().toUpperCase().replace(/[^A-Z.]/g,"");if(t&&!watchlist.includes(t))saveWatchlist([...watchlist,t]);e.target.value="";}}}
+            />
+            <button onClick={()=>{const el=document.getElementById("wl-input");const t=el.value.trim().toUpperCase().replace(/[^A-Z.]/g,"");if(t&&!watchlist.includes(t))saveWatchlist([...watchlist,t]);el.value="";}} style={{background:`${C.accent}20`,border:`1px solid ${C.accent}60`,color:C.accent,padding:"8px 14px",borderRadius:"6px",cursor:"pointer",fontSize:"12px",fontFamily:"monospace"}}>+ ADD</button>
+          </div>
+          {watchlist.length===0
+            ?<div style={{textAlign:"center",padding:"40px",color:C.textMuted,fontFamily:"monospace",fontSize:"12px"}}>Your watchlist is empty.</div>
+            :<><div style={{display:"flex",flexWrap:"wrap",gap:"8px",marginBottom:"16px"}}>
+              {watchlist.map(t=><span key={t} style={{display:"inline-flex",alignItems:"center",gap:"6px",background:`${C.accent}20`,color:C.accent,border:`1px solid ${C.accent}50`,borderRadius:"4px",padding:"4px 10px",fontSize:"13px",fontFamily:"monospace",fontWeight:"700"}}>
+                {t}<button onClick={()=>saveWatchlist(watchlist.filter(x=>x!==t))} style={{background:"none",border:"none",color:C.accentDim,cursor:"pointer",fontSize:"14px"}}>×</button>
+              </span>)}
+            </div>
+            <button onClick={()=>{setTab("screen");runScreen(watchlist);}} style={{background:`linear-gradient(135deg,${C.accent}cc,${C.accentDim})`,border:"none",color:"#000",padding:"10px 24px",borderRadius:"6px",cursor:"pointer",fontSize:"13px",fontFamily:"monospace",fontWeight:"700",letterSpacing:"1px"}}>▶ SCREEN ALL WATCHLIST TICKERS</button></>
+          }
+        </div>}
+
+      </div>
+    </div>
+  );
+}
+
+    // Mount
+    createRoot(document.getElementById('root')).render(
+      React.createElement(StockTerminal)
+    );
+  </script>
+</body>
+</html>
